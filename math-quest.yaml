@@ -1,0 +1,155 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Math Quest web app on EC2 (t3.small, Amazon Linux 2023)
+
+Resources:
+
+  MathQuestTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: MathQuestNotifications
+      DisplayName: Math Quest
+
+  LabInstanceSGIngressHTTP:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: sg-0cf8180e048803737
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: 0.0.0.0/0
+      Description: Allow HTTP for Math Quest web app
+
+  MathQuestInstanceV3:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.small
+      ImageId: ami-08e6829e013be2292
+      SubnetId: subnet-04a2fe458a5f75704
+      SecurityGroupIds:
+        - sg-0cf8180e048803737
+      IamInstanceProfile: GameInstanceProfile
+      Tags:
+        - Key: Name
+          Value: MathQuestServer
+      UserData:
+        Fn::Base64:
+          Fn::Join:
+            - ""
+            - - |
+                #!/bin/bash
+                yum update -y
+                yum install -y httpd python3
+                systemctl enable httpd
+              - "echo 'SNS_ARN="
+              - !Ref MathQuestTopic
+              - "' > /etc/mathquest.env\n"
+              - |
+                cat > /etc/httpd/conf.d/cgi.conf << 'EOF'
+                ScriptAlias /cgi-bin/ /var/www/cgi-bin/
+                <Directory "/var/www/cgi-bin">
+                  AllowOverride None
+                  Options +ExecCGI
+                  AddHandler cgi-script .py
+                  Require all granted
+                </Directory>
+                EOF
+                mkdir -p /var/www/cgi-bin
+                cat > /var/www/cgi-bin/subscribe.py << 'PYEOF'
+                #!/usr/bin/env python3
+                import sys,os,json,subprocess
+                def main():
+                 print("Content-Type: application/json\nAccess-Control-Allow-Origin: *\n")
+                 try:
+                  l=int(os.environ.get("CONTENT_LENGTH",0))
+                 except:
+                  l=0
+                 body=sys.stdin.buffer.read(l).decode("utf-8","replace")
+                 try:
+                  d=json.loads(body)
+                 except:
+                  print(json.dumps({"status":"error","detail":"bad json"}));return
+                 email=str(d.get("email","")).strip()
+                 if not email:
+                  print(json.dumps({"status":"error","detail":"no email"}));return
+                 env={}
+                 try:
+                  for line in open("/etc/mathquest.env"):
+                   k,_,v=line.strip().partition("=")
+                   env[k]=v
+                 except:
+                  pass
+                 arn=env.get("SNS_ARN","")
+                 if not arn:
+                  print(json.dumps({"status":"error","detail":"no arn"}));return
+                 r=subprocess.run(["/usr/bin/aws","sns","subscribe","--topic-arn",arn,"--protocol","email","--notification-endpoint",email,"--region","us-east-1"],capture_output=True)
+                 if r.returncode==0:
+                  print(json.dumps({"status":"ok"}))
+                 else:
+                  print(json.dumps({"status":"error","detail":r.stderr.decode("utf-8","replace")}))
+                main()
+                PYEOF
+                cat > /var/www/cgi-bin/submit.py << 'PYEOF'
+                #!/usr/bin/env python3
+                import sys,os,json,re,subprocess
+                from datetime import datetime,timezone
+                def main():
+                 print("Content-Type: application/json\nAccess-Control-Allow-Origin: *\n")
+                 try:
+                  l=int(os.environ.get("CONTENT_LENGTH",0))
+                 except:
+                  l=0
+                 body=sys.stdin.buffer.read(l).decode("utf-8","replace")
+                 try:
+                  d=json.loads(body)
+                 except:
+                  print(json.dumps({"status":"error"}));return
+                 username=str(d.get("username","anonymous")).strip()
+                 answer=d.get("answer","")
+                 level=int(d.get("level",0))
+                 correct=bool(d.get("correct",False))
+                 attempts=int(d.get("attempts",0))
+                 ts=datetime.now(timezone.utc).isoformat()
+                 record={"username":username,"answer":answer,"level":level,"correct":correct,"timestamp":ts}
+                 safe=re.sub(r"[^a-zA-Z0-9_-]","_",username)
+                 ts2=ts.replace(":","-").replace(".","-")
+                 key="answers/{}/{}-level{}.json".format(safe,ts2,level)
+                 bucket="resource-bucket-81b904c0"
+                 subprocess.run(["/usr/bin/aws","s3","cp","-","s3://{}/{}".format(bucket,key),"--content-type","application/json","--region","us-east-1"],input=json.dumps(record).encode(),capture_output=True)
+                 env={}
+                 try:
+                  for line in open("/etc/mathquest.env"):
+                   k,_,v=line.strip().partition("=")
+                   env[k]=v
+                 except:
+                  pass
+                 arn=env.get("SNS_ARN","")
+                 notify=str(d.get("notify",""))
+                 if arn and notify in ("halfway","complete"):
+                  if notify=="halfway":
+                   subj="Math Quest: {} reached the halfway point!".format(username)
+                   msg="Student: {}\nMilestone: Completed Level 4 (halfway)\nTime: {}\nAttempts so far: {}".format(username,ts,attempts)
+                  else:
+                   subj="Math Quest: {} completed all 8 levels!".format(username)
+                   msg="Student: {}\nMilestone: Completed all 8 levels\nTime: {}\nTotal attempts: {}".format(username,ts,attempts)
+                  subprocess.run(["/usr/bin/aws","sns","publish","--topic-arn",arn,"--subject",subj,"--message",msg,"--region","us-east-1"],capture_output=True)
+                 print(json.dumps({"status":"ok","key":key}))
+                main()
+                PYEOF
+                chmod +x /var/www/cgi-bin/subscribe.py /var/www/cgi-bin/submit.py
+                cat > /var/www/html/index.html << 'HTMLEOF'
+                <!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Math Quest</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:Arial,sans-serif;background:#1a1a2e;color:#eee;display:flex;justify-content:center;align-items:center;min-height:100vh}.container{background:#16213e;border-radius:12px;padding:40px;max-width:520px;width:90%;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.4)}h1{color:#e94560;font-size:2rem;margin-bottom:8px}.sub{color:#a8a8b3;margin-bottom:24px;font-size:.95rem}.board{display:flex;justify-content:space-around;background:#0f3460;border-radius:8px;padding:12px;margin-bottom:28px}.si{font-size:.9rem;color:#a8a8b3}.si span{display:block;font-size:1.4rem;font-weight:700;color:#e94560}.badge{background:#e94560;color:#fff;border-radius:20px;padding:4px 16px;font-size:.85rem;display:inline-block;margin-bottom:16px}.qtext{font-size:1.4rem;font-weight:700;margin-bottom:24px;color:#fff;min-height:40px}input{width:100%;padding:12px 16px;font-size:1.1rem;border:2px solid #0f3460;border-radius:8px;background:#0f3460;color:#fff;outline:none;margin-bottom:16px;text-align:center}input:focus{border-color:#e94560}button{width:100%;padding:12px;font-size:1rem;font-weight:700;border:none;border-radius:8px;cursor:pointer}.bp{background:#e94560;color:#fff}.bp:hover{background:#c73652}.bs{background:#0f3460;color:#fff;margin-top:12px}.bs:hover{background:#1a4a8a}.fb{margin:12px 0;padding:10px;border-radius:8px;font-weight:700;min-height:40px}.fc{background:#1a4a2a;color:#4caf50}.fw{background:#4a1a1a;color:#f44336}.pb{background:#0f3460;border-radius:20px;height:8px;margin-bottom:20px;overflow:hidden}.pf{height:100%;background:#e94560;border-radius:20px;transition:width .4s}.hidden{display:none}.fs{font-size:3rem;font-weight:700;color:#fff;margin:16px 0}.info{color:#a8a8b3;margin-bottom:20px}</style></head><body><div class="container"><h1>Math Quest</h1><p class="sub">8 levels of progressive math challenges</p><div id="reg"><p class="info">Enter your details to begin</p><input type="text" id="ni" placeholder="Your name" maxlength="40" autocomplete="off"><input type="email" id="ei" placeholder="Your email" maxlength="80" autocomplete="off"><button class="bp" onclick="register()">Start Quest</button></div><div id="confirm" class="hidden"><p style="font-size:1.3rem;color:#e94560;margin-bottom:16px">Check your email!</p><p class="info">A confirmation email has been sent to <span id="conf-email" style="color:#fff"></span>.<br><br>Please confirm your subscription to receive milestone notifications, then click below to start playing.</p><button class="bp" onclick="beginGame()">I confirmed - Start Playing</button></div><div id="game" class="hidden"><div class="board"><div class="si">Score <span id="sc">0</span></div><div class="si">Correct <span id="co">0</span></div><div class="si">Attempts <span id="at">0</span></div></div><div class="pb"><div class="pf" id="pf" style="width:0%"></div></div><div class="badge" id="lb">Level 1</div><div class="qtext" id="qt"></div><input type="number" id="ai" placeholder="Your answer" autocomplete="off"><div class="fb" id="fb"></div><button class="bp" onclick="submitAnswer()">Submit Answer</button></div><div id="end" class="hidden"><h2 style="font-size:1.8rem;color:#e94560;margin-bottom:12px">Quest Complete!</h2><p class="info">You answered all 8 levels.</p><div class="fs" id="fs">0 / 8</div><p id="fm" class="info"></p><button class="bs" onclick="restart()">Play Again</button></div></div><script>var Q=[{l:1,t:"What is 7 + 8?",a:15},{l:2,t:"What is 12 * 5?",a:60},{l:3,t:"What is 144 / 12?",a:12},{l:4,t:"What is 15 squared?",a:225},{l:5,t:"What is the square root of 196?",a:14},{l:6,t:"What is 2 to the power of 5?",a:32},{l:7,t:"What is 18% of 250?",a:45},{l:8,t:"What is (8 * 9) + (15 - 7) * 3?",a:96}];var uname="",uemail="",state={c:0,sc:0,co:0,at:0},startTime=null;function show(id){["reg","confirm","game","end"].forEach(function(x){document.getElementById(x).classList.add("hidden")});document.getElementById(id).classList.remove("hidden")}function register(){var n=document.getElementById("ni").value.trim(),e=document.getElementById("ei").value.trim();if(!n){alert("Enter your name.");return}if(!e||!e.includes("@")){alert("Enter a valid email.");return}uname=n;uemail=e;fetch("/cgi-bin/subscribe.py",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:e})}).catch(function(){});document.getElementById("conf-email").textContent=e;show("confirm")}function beginGame(){state={c:0,sc:0,co:0,at:0};startTime=new Date();show("game");render()}function render(){if(state.c>=Q.length){endGame();return}var q=Q[state.c];document.getElementById("lb").textContent="Level "+q.l;document.getElementById("qt").textContent=q.t;document.getElementById("ai").value="";document.getElementById("fb").textContent="";document.getElementById("fb").className="fb";document.getElementById("pf").style.width=(state.c/Q.length*100)+"%";document.getElementById("sc").textContent=state.sc;document.getElementById("co").textContent=state.co;document.getElementById("at").textContent=state.at;document.getElementById("ai").focus()}function submitAnswer(){var v=document.getElementById("ai").value.trim();if(v==="")return;var val=parseFloat(v),q=Q[state.c],ok=(val===q.a),fb=document.getElementById("fb");state.at++;var notify="";state.c++;if(state.c===4)notify="halfway";else if(state.c===8)notify="complete";var payload={username:uname,answer:String(val),level:q.l,correct:ok,attempts:state.at,notify:notify};fetch("/cgi-bin/submit.py",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}).catch(function(){});if(ok){state.sc+=10;state.co++;fb.textContent="Correct! Well done.";fb.className="fb fc"}else{fb.textContent="Wrong answer. Moving to the next question.";fb.className="fb fw"}document.getElementById("sc").textContent=state.sc;document.getElementById("co").textContent=state.co;document.getElementById("at").textContent=state.at;setTimeout(function(){if(state.c>=Q.length)endGame();else render()},ok?900:1200)}function endGame(){show("end");document.getElementById("fs").textContent=state.co+" / 8";var m=state.co===8?"Perfect score! You are a Math Master!":state.co>=6?"Great job! Almost there.":state.co>=4?"Good effort! Keep practicing.":"Keep going, you will get better!";document.getElementById("fm").textContent=m}function restart(){show("reg");document.getElementById("ni").value="";document.getElementById("ei").value=""}document.addEventListener("keydown",function(e){if(e.key!=="Enter")return;var g=document.getElementById("game");if(!g.classList.contains("hidden"))submitAnswer();else if(!document.getElementById("reg").classList.contains("hidden"))register()});</script></body></html>
+                HTMLEOF
+                systemctl start httpd
+
+Outputs:
+  TopicArn:
+    Description: SNS Topic ARN for Math Quest notifications
+    Value: !Ref MathQuestTopic
+
+  InstancePublicIP:
+    Description: Public IP of the Math Quest server
+    Value: !GetAtt MathQuestInstanceV3.PublicIp
+
+  WebAppURL:
+    Description: URL to access the Math Quest game
+    Value: !Sub "http://${MathQuestInstanceV3.PublicIp}"
