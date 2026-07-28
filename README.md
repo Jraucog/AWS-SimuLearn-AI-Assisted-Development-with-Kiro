@@ -146,6 +146,6 @@ Attempts so far: 5
 
 ## Autor
 
-**Jorge Raucog** — [@Jraucog](https://github.com/Jraucog)
+**Joshua Rauco** — [@Jraucog](https://github.com/Jraucog)
 
 Curso: *AWS SimuLearn — AI-Assisted Development with Kiro*
